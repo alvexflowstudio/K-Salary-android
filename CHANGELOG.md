@@ -6,6 +6,13 @@ The project follows Semantic Versioning where practical.
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-26
+
+### Fixed
+
+- Reject malformed or unsupported salary backups before replacing saved calendar records, shift templates, and monthly snapshots.
+- Roll back the entire replacement if any database write fails. Restore valid backups in formats 1–4, including explicitly empty backups.
+
 ## [1.0.6] - 2026-11-07
 
 ### Fixed

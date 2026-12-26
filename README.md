@@ -104,13 +104,13 @@ The application does not replace professional legal, tax or accounting advice.
 
 K-Salary is currently under active development.
 
-Version: **1.0.6** (versionCode **7**).
+Version **1.0.7** (versionCode **8**).
 
-The [v1.0.6 GitHub release](https://github.com/alvexflowstudio/K-Salary-android/releases/tag/v1.0.6)
-includes the production-signed `app-release.apk`, signed by AlvexFlow Studio.
-The locally tested debug build is retained locally and is not published.
-See [release documentation](docs/releases/v1.0.6.md) for changes, APK hashes,
-signing identity and verification details.
+This update validates salary backups before replacing saved calendar records,
+shift templates, and monthly snapshots.
+
+Production APKs are distributed through [GitHub Releases](https://github.com/alvexflowstudio/K-Salary-android/releases).
+See the [v1.0.7 release notes](docs/releases/v1.0.7.md) for the fix and verification details.
 
 ## License
 
