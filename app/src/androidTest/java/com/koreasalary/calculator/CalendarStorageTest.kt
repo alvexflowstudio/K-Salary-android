@@ -5,8 +5,15 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.platform.app.InstrumentationRegistry
+import com.google.gson.JsonArray
+import com.google.gson.JsonNull
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import com.koreasalary.calculator.data.local.AppDatabase
 import com.koreasalary.calculator.data.local.entity.DayRecordEntity
+import com.koreasalary.calculator.data.local.entity.MonthlySnapshotEntity
+import com.koreasalary.calculator.data.local.entity.ShiftTemplateEntity
 import com.koreasalary.calculator.data.model.*
 import com.koreasalary.calculator.data.repository.SalaryRepository
 import kotlinx.coroutines.runBlocking
@@ -83,4 +90,196 @@ class CalendarStorageTest {
             assertEquals(8.0, WorkHours.from(explicit).regular, 0.0)
         } finally { database.close() }
     }
+
+    private data class StoredRows(
+        val templates: List<ShiftTemplateEntity>,
+        val days: List<DayRecordEntity>,
+        val snapshots: List<MonthlySnapshotEntity>
+    )
+
+    private suspend fun rows(database: AppDatabase) = StoredRows(
+        database.shiftTemplateDao().getAllTemplatesSync(),
+        database.dayRecordDao().getAllRecords().sortedBy { it.date },
+        database.monthlySnapshotDao().getAllSnapshots()
+    )
+
+    private suspend fun seedBackupTest(database: AppDatabase) {
+        database.shiftTemplateDao().insert(ShiftTemplateEntity(
+            id = 71, title = "Synthetic shift", colorHex = "#476A9C",
+            regularHours = 8.0, overtimeHours = 2.5, orderIndex = 3
+        ))
+        database.dayRecordDao().insertOrUpdateAll(listOf(
+            DayRecordEntity("2099-01-02", "2099-01", regularHours = 8.0,
+                overtimeHours = 2.5, nightHours = 4.0, templateId = 71L, note = "Synthetic note"),
+            DayRecordEntity("2099-02-01", "2099-02", holidayHours = 8.0,
+                holidayOvertimeHours = 2.0, isPaidHoliday = true, note = "Second month")
+        ))
+        database.monthlySnapshotDao().insertOrUpdate(MonthlySnapshotEntity(
+            yearMonth = "2099-01", hourlyRate = 12345.0,
+            deductionsJson = """{"isBusinessTax33Enabled":true}""",
+            allowancesJson = """{"fuelAllowance":3000}""", updatedAt = 123L
+        ))
+        database.monthlySnapshotDao().insertOrUpdate(MonthlySnapshotEntity(
+            yearMonth = "2099-02", hourlyRate = 23456.0,
+            deductionsJson = "{}", allowancesJson = "{}", updatedAt = 456L
+        ))
+    }
+
+    @Test fun malformedBackupsAreRejectedWithoutChangingAnyStoredRow() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            seedBackupTest(database)
+            val repository = SalaryRepository(database)
+            val before = rows(database)
+            val valid = JsonParser.parseString(repository.exportDataToJson()).asJsonObject
+            val bad = mutableListOf(
+                "{}" to "{}",
+                "unrelated object" to """{"unrelated":true}""",
+                "no root object" to "[]",
+                "null root" to "null",
+                "invalid syntax" to "{",
+                "trailing input" to valid.toString() + "{}",
+                "duplicate collection" to valid.toString().replaceFirst(
+                    "{", """{"dayRecords":[],"""
+                ),
+                "non-standard JSON" to valid.toString().replaceFirst("{", "{/* comment */"),
+                "excessive nesting" to valid.toString().replaceFirst(
+                    "{", """{"extra":""" + "[".repeat(70) + "0" + "]".repeat(70) + ","
+                )
+            )
+            for (name in listOf("templates", "dayRecords", "snapshots")) {
+                bad += "$name absent" to valid.deepCopy().apply { remove(name) }.toString()
+                for (wrong in listOf(JsonNull.INSTANCE, JsonObject(), JsonPrimitive("oops"),
+                    JsonPrimitive(5), JsonPrimitive(true))) {
+                    bad += "$name wrong type $wrong" to valid.deepCopy().apply { add(name, wrong) }.toString()
+                }
+                for (wrong in listOf(JsonNull.INSTANCE, JsonObject(), JsonPrimitive("oops"))) {
+                    bad += "$name invalid item $wrong" to valid.deepCopy().apply {
+                        add(name, JsonArray().apply { add(wrong) })
+                    }.toString()
+                }
+            }
+            bad += "version absent" to valid.deepCopy().apply { remove("version") }.toString()
+            for (wrong in listOf(JsonNull.INSTANCE, JsonPrimitive("4"), JsonPrimitive(false),
+                JsonObject(), JsonPrimitive(0), JsonPrimitive(-1), JsonPrimitive(4.5), JsonPrimitive(5),
+                JsonPrimitive(4294967300L))) {
+                bad += "invalid version $wrong" to valid.deepCopy().apply { add("version", wrong) }.toString()
+            }
+            for ((collection, field) in listOf(
+                "templates" to "regularHours", "dayRecords" to "workHoursVersion",
+                "dayRecords" to "note", "snapshots" to "hourlyRate",
+                "snapshots" to "companySize"
+            )) {
+                bad += "$collection missing $field" to valid.deepCopy().apply {
+                    getAsJsonArray(collection)[0].asJsonObject.remove(field)
+                }.toString()
+            }
+            bad += "wrong numeric type" to valid.deepCopy().apply {
+                getAsJsonArray("dayRecords")[0].asJsonObject.addProperty("regularHours", "8")
+            }.toString()
+            bad += "mismatched day and month" to valid.deepCopy().apply {
+                getAsJsonArray("dayRecords")[0].asJsonObject.addProperty("yearMonth", "2099-03")
+            }.toString()
+            bad += "duplicate day" to valid.deepCopy().apply {
+                val days = getAsJsonArray("dayRecords")
+                days.add(days[0].deepCopy())
+            }.toString()
+            for (name in listOf("templates", "snapshots")) {
+                bad += "duplicate $name" to valid.deepCopy().apply {
+                    val collection = getAsJsonArray(name)
+                    collection.add(collection[0].deepCopy())
+                }.toString()
+            }
+            bad += "invalid nested snapshot JSON" to valid.deepCopy().apply {
+                getAsJsonArray("snapshots")[0].asJsonObject.addProperty("deductionsJson", "[")
+            }.toString()
+            bad += "invalid nested snapshot row" to valid.deepCopy().apply {
+                getAsJsonArray("snapshots")[0].asJsonObject.addProperty(
+                    "allowancesJson", """{"customBonuses":[null]}"""
+                )
+            }.toString()
+
+            for ((label, json) in bad) {
+                assertFalse(label, repository.importDataFromJson(json))
+                assertEquals(label, before, rows(database))
+            }
+        } finally { database.close() }
+    }
+
+    @Test fun supportedBackupsRestoreAndExplicitEmptyBackupRemainsValid() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val emptyDatabase = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            seedBackupTest(database)
+            val repository = SalaryRepository(database)
+            val original = rows(database)
+            val current = repository.exportDataToJson()
+            assertTrue(repository.importDataFromJson(current))
+            assertEquals(original, rows(database))
+
+            for (version in 1..3) {
+                // Sparse legacy format matches the existing compatibility fixture.
+                val json = """{"version":$version,"templates":[{"id":7,"title":"old","colorHex":"#476A9C","regularHours":8,"isSundayPay":true}],"dayRecords":[{"date":"2026-11-01","yearMonth":"2026-11","regularHours":8,"overtimeHours":2.5,"holidayHours":3,"isSundayPay":true,"note":"old"}],"snapshots":[{"yearMonth":"2026-11","hourlyRate":10000,"deductionsJson":"{}","allowancesJson":"{}","updatedAt":123}]}"""
+                assertTrue("legacy v$version", repository.importDataFromJson(json))
+                val restored = rows(database)
+                assertEquals("old", restored.days.single().note)
+                assertEquals(0, restored.days.single().workHoursVersion)
+                assertEquals(10000.0, restored.snapshots.single().hourlyRate, 0.0)
+                assertEquals(CompanySize.FIVE_OR_MORE, restored.snapshots.single().companySize)
+                assertEquals("old", restored.templates.single().title)
+                assertTrue(repository.importDataFromJson(repository.exportDataToJson()))
+                assertEquals(restored, rows(database))
+            }
+
+            val empty = JsonParser.parseString(SalaryRepository(emptyDatabase).exportDataToJson()).asJsonObject
+            for (version in 1..4) {
+                assertTrue(repository.importDataFromJson(current))
+                assertEquals(original, rows(database))
+                empty.addProperty("version", version)
+                assertTrue("empty v$version", repository.importDataFromJson(empty.toString()))
+                val restoredEmpty = rows(database)
+                assertTrue(restoredEmpty.days.isEmpty())
+                assertTrue(restoredEmpty.snapshots.isEmpty())
+                assertEquals(ShiftTemplateEntity.builtInDefaults(), restoredEmpty.templates.map { it.copy(id = 0) })
+            }
+        } finally {
+            emptyDatabase.close()
+            database.close()
+        }
+    }
+
+    @Test fun legacyTemplatesWithGeneratedIdsKeepEveryRow() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val repository = SalaryRepository(database)
+            val json = """{"version":1,"templates":[{"title":"Generated","colorHex":"#476A9C"},
+                {"id":1,"title":"Explicit","colorHex":"#476A9C"}],"dayRecords":[],"snapshots":[]}"""
+            assertTrue(repository.importDataFromJson(json))
+            assertEquals(
+                mapOf(1L to "Explicit", 2L to "Generated"),
+                rows(database).templates.associate { it.id to it.title }
+            )
+        } finally { database.close() }
+    }
+
+    @Test fun failureDuringReplacementRollsBackAllThreeTables() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            seedBackupTest(database)
+            val repository = SalaryRepository(database)
+            val before = rows(database)
+            val backup = JsonParser.parseString(repository.exportDataToJson()).asJsonObject
+            backup.getAsJsonArray("templates")[0].asJsonObject.addProperty("title", "Replacement")
+            backup.getAsJsonArray("dayRecords")[0].asJsonObject.addProperty("note", "Replacement")
+            backup.getAsJsonArray("snapshots")[0].asJsonObject.addProperty("hourlyRate", 30000.0)
+            // Fail the last category after the DELETEs and prior inserts have executed.
+            database.openHelper.writableDatabase.execSQL(
+                """CREATE TRIGGER fail_import_snapshot BEFORE INSERT ON monthly_snapshots
+                   BEGIN SELECT RAISE(ABORT, 'test rollback'); END"""
+            )
+            assertFalse(repository.importDataFromJson(backup.toString()))
+            assertEquals(before, rows(database))
+        } finally { database.close() }
+    }
+
 }
